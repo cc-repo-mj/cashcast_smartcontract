@@ -1,0 +1,133 @@
+pragma cashscript ^0.13.0;
+
+// TreasuryMintV2 - genesis reserve + minting baton for AccountVaultV2.
+//
+// Tested in the VM (covenant/test/treasury_mint_v2.sim.mjs) and on a regtest
+// node; used by the site's engine. Not audited: use at your own risk. Design:
+// docs/NONCUSTODIAL_VAULT_V2_DESIGN.md.
+//
+// The same covenant as TreasuryMint with one difference: the account it mints
+// is the v2 account. Its NFT is MUTABLE (AccountVaultV2 rewrites it) and its
+// commitment is 57 bytes:
+//
+//   ownerPkh(20) | tradingPkh(20) | epoch(4) | state(1) | seq(4) | cap(8)
+//
+// A new account starts active, in epoch 0, with no claim on it. The trading
+// key and the cap are whatever the owner signed: the owner co-signs this
+// transaction, so nobody else can choose the key that signs their notes or
+// how much it may commit.
+//
+// As before: fungible supply is fixed at genesis and can only decrease, the
+// baton only mints account structure, and a deposit is one atomic transaction
+// signed by the operator and the owner.
+
+contract TreasuryMintV2(
+    pubkey operatorPk,
+    bytes32 tokenCategory,
+    bytes vaultLock          // the AccountVaultV2 P2SH locking bytecode (a constant post-genesis)
+) {
+    function deposit(sig operatorSig, sig ownerSig, pubkey ownerPk) {
+        require(checkSig(operatorSig, operatorPk));   // operator authorises spending the treasury
+        require(checkSig(ownerSig, ownerPk));         // owner authorises the binding, the trading key and the cap
+        int i = this.activeInputIndex;
+
+        // The treasury being spent carries the minting baton + reserve.
+        bytes inHead, bytes inCap = tx.inputs[i].tokenCategory.split(32);
+        require(inHead == tokenCategory);
+        require(inCap == 0x02);                        // minting capability
+        int reserveIn = tx.inputs[i].tokenAmount;
+
+        // out[0] = the new account: at the vault covenant, MUTABLE, PEGGED
+        // (fungible amount == its own satoshis == the BCH backing it).
+        require(tx.outputs[0].lockingBytecode == vaultLock);
+        require(tx.outputs[0].tokenCategory == tokenCategory + 0x01);
+        require(tx.outputs[0].tokenAmount == tx.outputs[0].value);   // the peg
+        int depositAmount = tx.outputs[0].tokenAmount;
+
+        // Its commitment: this owner, active, epoch 0, no claim. An account
+        // minted exiting or claimed would hand the operator, or a stranger
+        // with a stale note, a head start the owner never agreed to.
+        bytes n = tx.outputs[0].nftCommitment;
+        require(n.length == 57);
+        require(n.split(20)[0] == hash160(ownerPk));
+        bytes tail = n.split(40)[1];                   // epoch|state|seq|cap
+        require(tail.split(9)[0] == 0x000000000000000000);   // epoch 0, active, seq 0
+        // The cap is a non-negative amount the vault can read back as a number.
+        int cap = int(tail.split(9)[1]);
+        require(cap >= 0);
+        require(toPaddedBytes(cap, 8) == tail.split(9)[1]);
+
+        // out[1] = treasury recreated: same covenant, baton preserved, reserve reduced
+        // by exactly the deposit (value-conserving; can only move reserve INTO an account).
+        require(tx.outputs[1].lockingBytecode == tx.inputs[i].lockingBytecode);
+        bytes t1Head, bytes t1Cap = tx.outputs[1].tokenCategory.split(32);
+        require(t1Head == tokenCategory);
+        require(t1Cap == 0x02);                        // minting baton preserved
+        require(tx.outputs[1].tokenAmount == reserveIn - depositAmount);
+
+        // No OTHER output may carry the category - blocks stray baton-minted NFTs or
+        // bare fungible. Unrolled over outputs[2..5].
+        require(tx.outputs.length <= 6);
+        if (tx.outputs.length > 2) { if (tx.outputs[2].tokenCategory.length >= 32) { require(tx.outputs[2].tokenCategory.split(32)[0] != tokenCategory); } }
+        if (tx.outputs.length > 3) { if (tx.outputs[3].tokenCategory.length >= 32) { require(tx.outputs[3].tokenCategory.split(32)[0] != tokenCategory); } }
+        if (tx.outputs.length > 4) { if (tx.outputs[4].tokenCategory.length >= 32) { require(tx.outputs[4].tokenCategory.split(32)[0] != tokenCategory); } }
+        if (tx.outputs.length > 5) { if (tx.outputs[5].tokenCategory.length >= 32) { require(tx.outputs[5].tokenCategory.split(32)[0] != tokenCategory); } }
+
+        // Baton silo: a deposit never runs alongside a vault spend - so no
+        // input may be an AccountVaultV2. (topUp below is the one function that
+        // does, and it pins the account to input 0.)
+        require(tx.inputs.length <= 4);
+        if (tx.inputs.length > 0) { require(tx.inputs[0].lockingBytecode != vaultLock); }
+        if (tx.inputs.length > 1) { require(tx.inputs[1].lockingBytecode != vaultLock); }
+        if (tx.inputs.length > 2) { require(tx.inputs[2].lockingBytecode != vaultLock); }
+        if (tx.inputs.length > 3) { require(tx.inputs[3].lockingBytecode != vaultLock); }
+    }
+
+    // topUp - add value to an EXISTING account, so an owner never holds two
+    // coins. A note names the owner and the epoch but not the coin, so two
+    // coins of one owner would let a single note be claimed on both.
+    //
+    // input 0 is the account, spent by its own cooperativeMove (operator AND
+    // owner sign; it recreates the account in output 0, active, next epoch,
+    // with the trading key and cap the owner signed). input 1 is this
+    // treasury. The account grows by exactly what the reserve gives up; the
+    // satoshis behind it come from the other inputs, as in a deposit.
+    // outputs: [0] the account, [1] the treasury recreated, then change.
+    function topUp(sig operatorSig) {
+        require(checkSig(operatorSig, operatorPk));
+        require(this.activeInputIndex == 1);
+
+        bytes inHead, bytes inCap = tx.inputs[1].tokenCategory.split(32);
+        require(inHead == tokenCategory);
+        require(inCap == 0x02);                        // minting capability
+        int reserveIn = tx.inputs[1].tokenAmount;
+
+        // The account in and out: one of ours, kept at the vault, same owner.
+        require(tx.inputs[0].lockingBytecode == vaultLock);
+        require(tx.inputs[0].tokenCategory == tokenCategory + 0x01);
+        require(tx.outputs[0].lockingBytecode == vaultLock);
+        require(tx.outputs[0].tokenCategory == tokenCategory + 0x01);
+        require(tx.outputs[0].nftCommitment.split(20)[0] == tx.inputs[0].nftCommitment.split(20)[0]);
+        int added = tx.outputs[0].tokenAmount - tx.inputs[0].tokenAmount;
+        require(added > 0);
+
+        // The treasury recreated: baton kept, reserve down by exactly `added`.
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        bytes t1Head, bytes t1Cap = tx.outputs[1].tokenCategory.split(32);
+        require(t1Head == tokenCategory);
+        require(t1Cap == 0x02);
+        require(tx.outputs[1].tokenAmount == reserveIn - added);
+
+        // No OTHER output may carry the category.
+        require(tx.outputs.length <= 6);
+        if (tx.outputs.length > 2) { if (tx.outputs[2].tokenCategory.length >= 32) { require(tx.outputs[2].tokenCategory.split(32)[0] != tokenCategory); } }
+        if (tx.outputs.length > 3) { if (tx.outputs[3].tokenCategory.length >= 32) { require(tx.outputs[3].tokenCategory.split(32)[0] != tokenCategory); } }
+        if (tx.outputs.length > 4) { if (tx.outputs[4].tokenCategory.length >= 32) { require(tx.outputs[4].tokenCategory.split(32)[0] != tokenCategory); } }
+        if (tx.outputs.length > 5) { if (tx.outputs[5].tokenCategory.length >= 32) { require(tx.outputs[5].tokenCategory.split(32)[0] != tokenCategory); } }
+
+        // Exactly one account in the transaction: input 0.
+        require(tx.inputs.length <= 4);
+        if (tx.inputs.length > 2) { require(tx.inputs[2].lockingBytecode != vaultLock); }
+        if (tx.inputs.length > 3) { require(tx.inputs[3].lockingBytecode != vaultLock); }
+    }
+}

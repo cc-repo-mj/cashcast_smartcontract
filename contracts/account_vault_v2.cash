@@ -1,0 +1,314 @@
+pragma cashscript ^0.13.0;
+
+// AccountVaultV2 - an exit the operator can answer.
+//
+// Tested in the VM (covenant/test/vault_v2.sim.mjs and siblings) and on a
+// regtest node; used by the site's engine (covenant/src/vault_v2.mjs). Not
+// audited: use at your own risk. Design and rationale:
+// docs/NONCUSTODIAL_VAULT_V2_DESIGN.md.
+//
+// WHAT V1 COULD NOT DO: in AccountVaultNft the owner leaves alone after the
+// challenge window with the WHOLE coin, whatever the account owes. A bet only
+// changes the site's ledger, so a loser who refuses to co-sign the settlement
+// keeps the stake.
+//
+// THE CHANGE: every time the account commits coins to trading, its TRADING KEY
+// signs a note "L satoshis of this account are committed". Leaving alone is
+// announce -> wait: during the wait the operator shows the latest note and the
+// covenant holds L back and pays the rest to the owner. The owner can overturn
+// an out-of-date note with a later one the operator signed.
+//
+// One UTXO per account under one shared covenant, fungible amount pegged to
+// satoshis - as v1. The account NFT is now MUTABLE (held only by this covenant,
+// which rewrites it under the rules below) and its commitment is 57 bytes:
+//
+//   ownerPkh(20) | tradingPkh(20) | epoch(4) | state(1) | seq(4) | cap(8)
+//
+//   epoch  +1 on every cooperativeMove. A note names its epoch, so a note for a
+//          loss already folded on chain by a settlement cannot be used again.
+//   state  0x00 active, 0x01 exiting (owner announced), 0x02 claimed (operator
+//          showed a note; the claimed amount waits for a rebuttal).
+//   seq    the note the operator claimed with (state 0x02 only, else zero).
+//   cap    the most the trading key may commit. Set by the owner's wallet in a
+//          cooperativeMove; a note above it is not claimable.
+//
+// A note is  "CCV2" | tokenCategory(32) | ownerPkh(20) | epoch(4) | seq(4) | L(8)
+// signed with OP_CHECKDATASIG: by the trading key (claim) or the operator
+// (rebut). Integers are script numbers, little-endian, kept below 2^31.
+//
+// Amounts under MIN_CLAIM (1000 sat) are not worth an output and are ignored
+// in both directions, so nobody can block a spend by leaving dust.
+
+contract AccountVaultV2(
+    pubkey operatorPk,
+    bytes32 tokenCategory,
+    int claimWindow,
+    int rebutWindow
+) {
+    // cooperativeMove - operator AND owner. Top-ups (with TreasuryMintV2.topUp), withdrawals,
+    // settlements, changing the trading key or the cap, calling off an exit.
+    // The recreated account is always active, in the next epoch.
+    function cooperativeMove(sig operatorSig, sig ownerSig, pubkey ownerPk) {
+        require(checkSig(operatorSig, operatorPk));
+        int i = this.activeInputIndex;
+
+        bytes c = tx.inputs[i].nftCommitment;
+        require(c.length == 57);
+        bytes20 ownerPkh = unsafe_bytes20(c.split(20)[0]);
+        bytes4 epoch = unsafe_bytes4(c.split(40)[1].split(4)[0]);
+        require(hash160(ownerPk) == ownerPkh);
+        require(checkSig(ownerSig, ownerPk));
+
+        require(tx.inputs[i].tokenCategory == tokenCategory + 0x01);
+        require(tx.inputs[i].tokenAmount == tx.inputs[i].value);
+
+        bytes selfLock = tx.inputs[i].lockingBytecode;
+        bytes25 ownerP2pkh = new LockingBytecodeP2PKH(ownerPkh);
+
+        // This account's slot: pay the owner plain BCH (account closed, token
+        // burned) OR recreate the account, active, epoch + 1. The owner signs
+        // the transaction, so the new trading key and cap are theirs to choose.
+        if (tx.outputs[i].lockingBytecode == ownerP2pkh) {
+            require(tx.outputs[i].tokenCategory == 0x);
+        } else {
+            require(tx.outputs[i].lockingBytecode == selfLock);
+            require(tx.outputs[i].tokenCategory == tokenCategory + 0x01);
+            require(tx.outputs[i].tokenAmount == tx.outputs[i].value);
+            bytes n = tx.outputs[i].nftCommitment;
+            require(n.length == 57);
+            require(n.split(20)[0] == ownerPkh);
+            bytes nTail = n.split(40)[1];                           // epoch|state|seq|cap
+            require(nTail.split(4)[0] == toPaddedBytes(int(epoch) + 1, 4));
+            require(nTail.split(4)[1].split(5)[0] == 0x0000000000);   // active, seq 0
+            // The cap, as in a deposit: a non-negative number in its one 8-byte
+            // form. A negative cap would make every claim fail, so the owner
+            // could leave with what the trading key committed.
+            bytes capBytes = nTail.split(9)[1];
+            int cap = int(capBytes);
+            require(cap >= 0);
+            require(toPaddedBytes(cap, 8) == capBytes);
+        }
+
+        // GLOBAL scan of every output (at most 6). An output carrying our
+        // category is either the treasury's minting baton (tokenCategory + 0x02:
+        // it exists only at TreasuryMintV2, which recreates it at its own
+        // address, so it is here only in a top-up), or an account at this
+        // vault whose input at the SAME index is an account of this vault too.
+        // That input's own function then rules the output completely (its
+        // owner, epoch, state, cap and peg), so no coin can appear at the vault
+        // unless an account stands behind its slot. Without this, an account
+        // closing to its owner frees its NFT and tokens, and the transaction
+        // could write any account it likes.
+        require(tx.outputs.length <= 6);
+        if (tx.outputs.length > 0) {
+            if (tx.outputs[0].tokenCategory.length >= 32) {
+                if (tx.outputs[0].tokenCategory.split(32)[0] == tokenCategory) {
+                    if (tx.outputs[0].tokenCategory != tokenCategory + 0x02) {
+                        require(tx.outputs[0].lockingBytecode == selfLock);
+                        require(tx.inputs[0].lockingBytecode == selfLock);
+                        require(tx.inputs[0].tokenCategory == tokenCategory + 0x01);
+                    }
+                }
+            }
+        }
+        if (tx.outputs.length > 1) {
+            if (tx.outputs[1].tokenCategory.length >= 32) {
+                if (tx.outputs[1].tokenCategory.split(32)[0] == tokenCategory) {
+                    if (tx.outputs[1].tokenCategory != tokenCategory + 0x02) {
+                        require(tx.outputs[1].lockingBytecode == selfLock);
+                        require(tx.inputs[1].lockingBytecode == selfLock);
+                        require(tx.inputs[1].tokenCategory == tokenCategory + 0x01);
+                    }
+                }
+            }
+        }
+        if (tx.outputs.length > 2) {
+            if (tx.outputs[2].tokenCategory.length >= 32) {
+                if (tx.outputs[2].tokenCategory.split(32)[0] == tokenCategory) {
+                    if (tx.outputs[2].tokenCategory != tokenCategory + 0x02) {
+                        require(tx.outputs[2].lockingBytecode == selfLock);
+                        require(tx.inputs[2].lockingBytecode == selfLock);
+                        require(tx.inputs[2].tokenCategory == tokenCategory + 0x01);
+                    }
+                }
+            }
+        }
+        if (tx.outputs.length > 3) {
+            if (tx.outputs[3].tokenCategory.length >= 32) {
+                if (tx.outputs[3].tokenCategory.split(32)[0] == tokenCategory) {
+                    if (tx.outputs[3].tokenCategory != tokenCategory + 0x02) {
+                        require(tx.outputs[3].lockingBytecode == selfLock);
+                        require(tx.inputs[3].lockingBytecode == selfLock);
+                        require(tx.inputs[3].tokenCategory == tokenCategory + 0x01);
+                    }
+                }
+            }
+        }
+        if (tx.outputs.length > 4) {
+            if (tx.outputs[4].tokenCategory.length >= 32) {
+                if (tx.outputs[4].tokenCategory.split(32)[0] == tokenCategory) {
+                    if (tx.outputs[4].tokenCategory != tokenCategory + 0x02) {
+                        require(tx.outputs[4].lockingBytecode == selfLock);
+                        require(tx.inputs[4].lockingBytecode == selfLock);
+                        require(tx.inputs[4].tokenCategory == tokenCategory + 0x01);
+                    }
+                }
+            }
+        }
+        if (tx.outputs.length > 5) {
+            if (tx.outputs[5].tokenCategory.length >= 32) {
+                if (tx.outputs[5].tokenCategory.split(32)[0] == tokenCategory) {
+                    if (tx.outputs[5].tokenCategory != tokenCategory + 0x02) {
+                        require(tx.outputs[5].lockingBytecode == selfLock);
+                        require(tx.inputs[5].lockingBytecode == selfLock);
+                        require(tx.inputs[5].tokenCategory == tokenCategory + 0x01);
+                    }
+                }
+            }
+        }
+    }
+
+    // startExit - owner ALONE, any time. The same coin, marked exiting. The
+    // wait starts here: this.age of the new UTXO is the claim window's clock.
+    // Value and tokens are carried over exactly, so nothing of the category is
+    // left over to go anywhere else.
+    function startExit(sig ownerSig, pubkey ownerPk) {
+        int i = this.activeInputIndex;
+        bytes c = tx.inputs[i].nftCommitment;
+        require(c.length == 57);
+        require(hash160(ownerPk) == c.split(20)[0]);
+        require(checkSig(ownerSig, ownerPk));
+        require(c.split(44)[1].split(1)[0] == 0x00);                   // active
+        require(tx.inputs[i].tokenCategory == tokenCategory + 0x01);   // an account, not a coin someone sent here
+
+        require(tx.outputs[i].lockingBytecode == tx.inputs[i].lockingBytecode);
+        require(tx.outputs[i].value == tx.inputs[i].value);
+        require(tx.outputs[i].tokenCategory == tokenCategory + 0x01);
+        require(tx.outputs[i].tokenAmount == tx.inputs[i].tokenAmount);
+        require(tx.outputs[i].nftCommitment == c.split(44)[0] + 0x01 + c.split(45)[1]);
+    }
+
+    // claim - the operator answers an exit with the trading key's note. L (at
+    // most the cap, at most the coin) stays in the covenant as a claimed hold;
+    // the rest goes to the owner at once.
+    function claim(sig operatorSig, datasig noteSig, pubkey tradingPk, bytes4 seq, int amount) {
+        require(checkSig(operatorSig, operatorPk));
+        int i = this.activeInputIndex;
+        bytes c = tx.inputs[i].nftCommitment;
+        require(c.length == 57);
+        bytes20 ownerPkh = unsafe_bytes20(c.split(20)[0]);
+        bytes tail = c.split(40)[1];                                   // epoch|state|seq|cap
+        bytes4 epoch = unsafe_bytes4(tail.split(4)[0]);
+        require(tail.split(4)[1].split(1)[0] == 0x01);                 // exiting
+        require(tx.inputs[i].tokenCategory == tokenCategory + 0x01);   // an account, not a coin someone sent here
+        int cap = int(tail.split(9)[1]);
+
+        require(hash160(tradingPk) == c.split(20)[1].split(20)[0]);
+        bytes note = 0x43435632 + tokenCategory + ownerPkh + epoch + seq + toPaddedBytes(amount, 8);
+        require(checkDataSig(noteSig, note, tradingPk));
+
+        int value = tx.inputs[i].value;
+        int take = amount;
+        if (take > cap) { take = cap; }
+        if (take > value) { take = value; }
+        require(take >= 1000);
+
+        require(tx.outputs[i].lockingBytecode == tx.inputs[i].lockingBytecode);
+        require(tx.outputs[i].value == take);
+        require(tx.outputs[i].tokenCategory == tokenCategory + 0x01);
+        require(tx.outputs[i].tokenAmount == take);
+        require(tx.outputs[i].nftCommitment == c.split(44)[0] + 0x02 + seq + c.split(49)[1]);
+
+        // The rest of the coin is the owner's, now. The tokens that backed it
+        // are burned: this input may put the category in its own slot only.
+        if (value - take >= 1000) {
+            require(tx.outputs[i + 1].lockingBytecode == new LockingBytecodeP2PKH(ownerPkh));
+            require(tx.outputs[i + 1].value == value - take);
+            require(tx.outputs[i + 1].tokenCategory == 0x);
+        }
+        require(tx.outputs.length <= i + 3);
+        if (tx.outputs.length > i + 1) { require(tx.outputs[i + 1].tokenCategory == 0x); }
+        if (tx.outputs.length > i + 2) { require(tx.outputs[i + 2].tokenCategory == 0x); }
+        require(i == 0);
+    }
+
+    // rebut - the owner overturns a claim with a LATER note the operator
+    // signed (the operator co-signs every note that lowers L). The operator
+    // keeps the later amount; the difference returns to the owner.
+    function rebut(sig ownerSig, pubkey ownerPk, datasig operatorNoteSig, bytes4 newSeq, int newAmount) {
+        int i = this.activeInputIndex;
+        bytes c = tx.inputs[i].nftCommitment;
+        require(c.length == 57);
+        bytes20 ownerPkh = unsafe_bytes20(c.split(20)[0]);
+        bytes tail = c.split(40)[1];
+        bytes4 epoch = unsafe_bytes4(tail.split(4)[0]);
+        require(tail.split(4)[1].split(1)[0] == 0x02);                 // claimed
+        require(hash160(ownerPk) == ownerPkh);
+        require(checkSig(ownerSig, ownerPk));
+
+        require(int(newSeq) > int(tail.split(5)[1].split(4)[0]));
+        require(newAmount >= 0);
+        bytes note = 0x43435632 + tokenCategory + ownerPkh + epoch + newSeq + toPaddedBytes(newAmount, 8);
+        require(checkDataSig(operatorNoteSig, note, operatorPk));
+
+        int hold = tx.inputs[i].value;
+        int keep = newAmount;
+        if (keep < 1000) { keep = 0; }
+        require(keep < hold);
+
+        require(tx.outputs[i].lockingBytecode == new LockingBytecodeP2PKH(ownerPkh));
+        require(tx.outputs[i].value == hold - keep);
+        require(tx.outputs[i].tokenCategory == 0x);
+        if (keep > 0) {
+            require(tx.outputs[i + 1].lockingBytecode == new LockingBytecodeP2PKH(hash160(operatorPk)));
+            require(tx.outputs[i + 1].value == keep);
+            require(tx.outputs[i + 1].tokenCategory == 0x);
+        }
+        // The account token is burned here: no output may carry the category.
+        require(tx.outputs.length <= 3);
+        require(tx.outputs[0].tokenCategory == 0x);
+        if (tx.outputs.length > 1) { require(tx.outputs[1].tokenCategory == 0x); }
+        if (tx.outputs.length > 2) { require(tx.outputs[2].tokenCategory == 0x); }
+    }
+
+    // finishExit - nobody claimed within the window: the owner takes the coin.
+    // This is "money back if the site disappears".
+    function finishExit(sig ownerSig, pubkey ownerPk) {
+        int i = this.activeInputIndex;
+        bytes c = tx.inputs[i].nftCommitment;
+        require(c.length == 57);
+        require(hash160(ownerPk) == c.split(20)[0]);
+        require(checkSig(ownerSig, ownerPk));
+        require(c.split(44)[1].split(1)[0] == 0x01);                   // exiting
+        require(this.age >= claimWindow);
+
+        require(tx.outputs[i].lockingBytecode == new LockingBytecodeP2PKH(hash160(ownerPk)));
+        require(tx.outputs[i].value == tx.inputs[i].value);
+        require(tx.outputs[i].tokenCategory == 0x);
+        // The account token is burned here: no output may carry the category.
+        require(tx.outputs.length <= 3);
+        require(tx.outputs[0].tokenCategory == 0x);
+        if (tx.outputs.length > 1) { require(tx.outputs[1].tokenCategory == 0x); }
+        if (tx.outputs.length > 2) { require(tx.outputs[2].tokenCategory == 0x); }
+    }
+
+    // finishClaim - nobody rebutted within the window: the operator collects
+    // the claimed hold.
+    function finishClaim(sig operatorSig) {
+        require(checkSig(operatorSig, operatorPk));
+        int i = this.activeInputIndex;
+        bytes c = tx.inputs[i].nftCommitment;
+        require(c.length == 57);
+        require(c.split(44)[1].split(1)[0] == 0x02);                   // claimed
+        require(this.age >= rebutWindow);
+
+        require(tx.outputs[i].lockingBytecode == new LockingBytecodeP2PKH(hash160(operatorPk)));
+        require(tx.outputs[i].value == tx.inputs[i].value);
+        require(tx.outputs[i].tokenCategory == 0x);
+        // The account token is burned here: no output may carry the category.
+        require(tx.outputs.length <= 3);
+        require(tx.outputs[0].tokenCategory == 0x);
+        if (tx.outputs.length > 1) { require(tx.outputs[1].tokenCategory == 0x); }
+        if (tx.outputs.length > 2) { require(tx.outputs[2].tokenCategory == 0x); }
+    }
+}
