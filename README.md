@@ -117,9 +117,16 @@ publication.
 ## Reporting a problem
 
 Please report anything that breaks the properties above by opening an issue on
-this repository. Issues are public.
+this repository, or by email to
+[cashcast.bet@mailfence.com](mailto:cashcast.bet@mailfence.com). Issues are
+public; use email for anything that should not be public yet.
 
 Nothing is promised in return: no payment, and no fix or answer by a set date.
+
+## Links
+
+- Site: <https://cashcast.bet>
+- Social media: <https://topics.cash/t/cashcast-bet>
 
 ## Licence
 
